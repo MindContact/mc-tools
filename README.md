@@ -34,10 +34,15 @@ clean-caches/clean-caches.sh node pip docker # clear only the ones named
 
 - Everything it clears is re-downloaded or rebuilt on demand.
 - A target skips itself while the program using it is running.
-- `docker` clears the build cache, dangling images, anonymous volumes no
-  container uses, and stopped containers older than a week left by
-  `docker run` without `--name` or `--rm`. Named volumes (dev databases),
-  named containers and compose containers are never touched.
+- `docker` clears the build cache, dangling images, images no container
+  uses that were created more than `DOCKER_IMAGE_DAYS` days ago (default 30),
+  anonymous volumes no container uses, unused named volumes whose name matches
+  `DOCKER_CACHE_VOLUMES` (node_modules, Angular and NuGet caches by default),
+  and stopped containers older than a week left by `docker run` without
+  `--name` or `--rm`. Other named volumes (dev databases) are never removed:
+  the default run lists the unused ones so you can drop them by hand. Named
+  and compose containers are never touched, and whatever they use stays, even
+  while they are stopped.
 - `pacman` and `journal` need `sudo`.
 - `avd` deletes every AVD except `KEEP_AVD` (default `lite`), and recreates it
   from `KEEP_AVD_IMAGE` if missing, using the SDK at `ANDROID_SDK_ROOT`.

@@ -19,11 +19,16 @@
 # pub: ~/.pub-cache — every Flutter project needs `flutter pub get` afterwards.
 # browser / ide: Chrome, Firefox and JetBrains/VS Code caches, not profiles.
 # journal: keeps the last two weeks of system logs (needs sudo).
-# docker: build cache, dangling images, anonymous volumes no container uses
-#   (orphan node_modules mounts and the like) and stopped containers older than
-#   a week that Docker named itself (`docker run` without --name or --rm) and
-#   no compose project owns. Named volumes, which hold the local dev databases,
-#   and named or compose containers are never touched.
+# docker: build cache, dangling images, images no container (running or
+#   stopped) uses that were created more than $DOCKER_IMAGE_DAYS days ago
+#   (default 30; pulled or rebuilt on next use), anonymous volumes no container
+#   uses, unused named volumes whose name matches $DOCKER_CACHE_VOLUMES
+#   (node_modules, Angular and NuGet caches by default) and stopped containers
+#   older than a week that Docker named itself (`docker run` without --name or
+#   --rm) and no compose project owns. Other named volumes, which hold the
+#   local dev databases, are never removed: the unused ones are only listed by
+#   the default run. Named or compose containers are never touched, and what
+#   they use stays, even while they are stopped.
 set -euo pipefail
 # numfmt reads and writes decimals with the locale separator: docker prints
 # "10.44GB", which an Italian locale would read as 1044 GB.
@@ -38,6 +43,8 @@ SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}
 AVDMANAGER=$SDK/cmdline-tools/latest/bin/avdmanager
 KEEP_AVD=${KEEP_AVD:-lite}
 KEEP_AVD_IMAGE=${KEEP_AVD_IMAGE:-"system-images;android-34;google_apis;x86_64"}
+DOCKER_IMAGE_DAYS=${DOCKER_IMAGE_DAYS:-30}
+DOCKER_CACHE_VOLUMES=${DOCKER_CACHE_VOLUMES:-"*node[-_]modules *angular-cache *nuget*"}
 
 TARGETS=(gradle yay pacman avd claude-vm node pip dotnet maven pub playwright
          browser ide thumbnails journal docker flatpak)
@@ -58,7 +65,7 @@ declare -A DESC=(
   [ide]="JetBrains, VS Code, Antigravity caches"
   [thumbnails]="image thumbnails"
   [journal]="system logs older than 2 weeks (sudo)"
-  [docker]="build cache, dangling images, orphan volumes"
+  [docker]="build cache, old unused images, orphan volumes"
   [flatpak]="unused flatpak runtimes"
 )
 
@@ -96,6 +103,43 @@ stale() {
     '$1=="exited" && $2<cutoff && $3=="" && $4~/^[a-z]+_[a-z]+[0-9]*$/ {print $5}'
 }
 
+# load_df: one `docker system df -v` pass (slow on a busy daemon), kept in DF as
+#   I <repository> <unique size> <containers> <created yyyy-mm-dd>
+#   V <links> <labels> <size> <name>
+#   C <$CT_ROW> <size>
+DF=""
+load_df() {
+  [[ -z $DF ]] || return 0
+  DF=$(docker system df -v --format "{{range .Images}}I\t{{.Repository}}\t{{.UniqueSize}}\t{{.Containers}}\t{{slice .CreatedAt 0 10}}{{println}}{{end}}{{range .Volumes}}V\t{{.Links}}\t{{.Labels}}\t{{.Size}}\t{{.Name}}{{println}}{{end}}{{range .Containers}}C\t$CT_ROW\t{{.Size}}{{println}}{{end}}" 2>/dev/null) || DF=""
+}
+
+# cache_volume <name>: true when the name matches a $DOCKER_CACHE_VOLUMES glob
+cache_volume() {
+  local pat pats
+  read -ra pats <<<"$DOCKER_CACHE_VOLUMES"
+  # shellcheck disable=SC2053
+  for pat in "${pats[@]}"; do [[ $1 == $pat ]] && return 0; done
+  return 1
+}
+
+# unused_volumes <cache|kept>: from "<name>\t<value>\t<labels>" rows of volumes
+# no container uses, the name and value of the named caches (removed by clean)
+# or of the other named ones (kept: they may hold data). Labels come last
+# because `read` drops an empty field anywhere else.
+unused_volumes() {
+  local labels name value
+  while IFS=$'\t' read -r name value labels; do
+    [[ $labels == *com.docker.volume.anonymous* ]] && continue
+    if cache_volume "$name"; then [[ $1 == cache ]]; else [[ $1 == kept ]]; fi || continue
+    printf '%s\t%s\n' "$name" "$value"
+  done
+}
+
+# df_unused_volumes <cache|kept>: "<name>\t<size>" from DF
+df_unused_volumes() {
+  awk -F'\t' '$1=="V" && $2=="0" {print $5 "\t" $4 "\t" $3}' <<<"$DF" | sort | unused_volumes "$1"
+}
+
 # bytes <target>: what the target would free, in bytes; empty when unknown
 bytes() {
   case "$1" in
@@ -104,17 +148,20 @@ bytes() {
         | numfmt --from=iec 2>/dev/null ;;
     docker)
       has docker || return 0
-      # the same set clean() removes; `df -v` takes a while on a busy daemon
-      local df
-      df=$(docker system df -v --format "{{range .Images}}I\t{{.Repository}}\t{{.UniqueSize}}{{println}}{{end}}{{range .Volumes}}V\t{{.Links}}\t{{.Labels}}\t{{.Size}}{{println}}{{end}}{{range .Containers}}C\t$CT_ROW\t{{.Size}}{{println}}{{end}}" 2>/dev/null) \
-        || return 0
+      # The same set clean() removes. Images count their unique size only:
+      # layers shared between two removed images are freed too, so the real
+      # figure is higher.
+      load_df
+      [[ -n $DF ]] || return 0
       {
         docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null \
           | awk -F'\t' '$1=="Build Cache"{split($2,a," "); print a[1]}'
-        awk -F'\t' '$1=="I" && $2=="<none>" {print $3}
-                    $1=="V" && $2=="0" && $3~/com\.docker\.volume\.anonymous/ {print $4}' <<<"$df"
-        sed -n 's/^C\t//p' <<<"$df" | stale
-      } | sed 's/ .*//; s/B$//' | numfmt --from=si 2>/dev/null \
+        awk -F'\t' -v cutoff="$(date -d "$DOCKER_IMAGE_DAYS days ago" +%F)" \
+          '$1=="I" && $4=="0" && ($2=="<none>" || $5<cutoff) {print $3}
+           $1=="V" && $2=="0" && $3~/com\.docker\.volume\.anonymous/ {print $4}' <<<"$DF"
+        df_unused_volumes cache | cut -f2
+        sed -n 's/^C\t//p' <<<"$DF" | stale
+      } | sed 's/ .*//; s/kB$/K/; s/B$//' | numfmt --from=si 2>/dev/null \
         | awk '{s+=$1} END{print s+0}' ;;
     flatpak) ;;
     *)
@@ -134,7 +181,8 @@ running() {
 }
 
 list() {
-  local total=0 b rows=()
+  local total=0 b rows=() kept
+  has docker && load_df
   for t in "${TARGETS[@]}"; do
     b=$(bytes "$t" || true)
     # unknown sizes (-1) sort last
@@ -147,6 +195,15 @@ list() {
     printf '%-11s %8s  %s\n' "$t" "$(human "$b")" "${DESC[$t]}"
   done < <(printf '%s\n' "${rows[@]}" | sort -k1,1nr)
   printf '%-11s %8s\n' total "$(human "$total")"
+  kept=$(df_unused_volumes kept)
+  if [[ -n $kept ]]; then
+    echo
+    echo "docker: named volumes no container uses, never removed here (they may"
+    echo "hold data; drop one with: docker volume rm <name>)"
+    while IFS=$'\t' read -r name size; do
+      printf '  %9s  %s\n' "$size" "$name"
+    done <<<"$kept"
+  fi
   echo
   echo "clean: $0 all  or  $0 <cache> [<cache>...]"
 }
@@ -218,10 +275,14 @@ clean() {
       has docker || return 0
       docker builder prune -af
       docker image prune -f
+      # `until` reads the creation date of the image, not when it was pulled
+      docker image prune -af --filter "until=$(( DOCKER_IMAGE_DAYS * 24 ))h"
       docker ps -a --format "$CT_ROW\t{{.ID}}" | stale | xargs -r docker rm
       # Without -a (Docker 23+) only anonymous volumes go, including those of
       # the containers just removed; named volumes keep the dev databases.
-      docker volume prune -f ;;
+      docker volume prune -f
+      docker volume ls -f dangling=true --format '{{.Name}}\t-\t{{.Labels}}' \
+        | unused_volumes cache | cut -f1 | xargs -r docker volume rm ;;
     flatpak)
       has flatpak || return 0
       flatpak uninstall --unused -y ;;
